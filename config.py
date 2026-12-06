@@ -3,8 +3,8 @@ Configuración central del Escáner Multitemporal Binance -> Telegram (Modo Clou
 """
 import os
 
-TELEGRAM_BOT_TOKEN = os.getenv("9285337591:AAF9eHQY0aZMOx8uFw6OOHk4vmywPbVoH90", "").strip()
-TELEGRAM_CHAT_ID = os.getenv("6138073062", "").strip()
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 # Pares activos en Binance Spot (podés agregar o quitar los que operes)
 SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "PAXGUSDT", "EURUSDT"]
