@@ -1,0 +1,39 @@
+name: Escáner Multitemporal Binance
+
+on:
+  schedule:
+    # Se ejecuta automáticamente cada 5 minutos las 24 horas
+    - cron: '*/5 * * * *'
+  workflow_dispatch: # Permite probarlo manualmente con un clic
+
+permissions:
+  contents: write
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      - name: Ejecutar Escáner
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python scanner_cloud.py
+
+      - name: Guardar memoria de alertas
+        run: |
+          git config user.name "Scanner Bot"
+          git config user.email "bot@users.noreply.github.com"
+          git add alerts_state.json || true
+          git commit -m "chore: update alert state" || exit 0
+          git push
