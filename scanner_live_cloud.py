@@ -474,7 +474,7 @@ def check_open_signals(market_candles_1m: Dict[str, List[dict]], open_signals: L
 
 
 def run_monthly_ai_optimization(bot_cfg: dict, force_test: bool = False) -> Tuple[bool, str]:
-    """Ejecuta la auditoría mensual con Gemini AI."""
+    """Ejecuta la auditoría mensual con Gemini AI (compatible con claves AQ. y AIza.)."""
     now_arg = datetime.now(ARG_TZ)
     last_day = calendar.monthrange(now_arg.year, now_arg.month)[1]
     month_tag = now_arg.strftime("%Y-%m")
@@ -550,15 +550,29 @@ def run_monthly_ai_optimization(bot_cfg: dict, force_test: bool = False) -> Tupl
             "}"
         )
         try:
-            g_url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
-            g_resp = requests.post(
-                g_url,
-                json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json"}},
-                timeout=25,
-            )
-            g_resp.raise_for_status()
-            raw_text = g_resp.json()["candidates"][0]["content"]["parts"][0]["text"]
-            parsed = json.loads(raw_text)
+            parsed = None
+            last_err = None
+            endpoints_to_try = [
+                "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent",
+                "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.0-flash:generateContent",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+            ]
+            for g_url in endpoints_to_try:
+                g_resp = requests.post(
+                    g_url,
+                    params={"key": GEMINI_API_KEY},
+                    json={"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json"}},
+                    timeout=25,
+                )
+                if g_resp.status_code == 200:
+                    raw_text = g_resp.json()["candidates"][0]["content"]["parts"][0]["text"]
+                    parsed = json.loads(raw_text)
+                    break
+                last_err = f"{g_url.split('/models/')[1]} -> HTTP {g_resp.status_code}: {g_resp.text[:160]}"
+
+            if not parsed:
+                return False, f"Error llamando a Gemini API: {last_err}"
+
             ai_analysis = html.escape(str(parsed.get("diagnostico_tecnico", ai_analysis)))
             np = parsed.get("nuevos_parametros", {})
 
