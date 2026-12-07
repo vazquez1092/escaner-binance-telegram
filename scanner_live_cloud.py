@@ -1,7 +1,5 @@
 """
-Escáner Multitemporal 24/7 en Tiempo Real (Scalping, Day Trading, Swing Trading).
-Ejecuta un hilo continuo de escaneo cada 20 segundos y expone un endpoint /health
-para mantenerse activo 24/7 en Render mediante UptimeRobot.
+Escáner Multitemporal 24/7 en Tiempo Real con Seguimiento de Efectividad (Win Rate) en Supabase.
 """
 import os
 import re
@@ -21,6 +19,9 @@ logging.basicConfig(
     datefmt="%Y-%m-%d %H:%M:%S",
 )
 
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_ANON_KEY", "").strip()
+
 STRATEGIES = {
     "SCALPING": {"high": "1h", "mid": "5m", "low": "1m"},
     "DAY TRADING": {"high": "1d", "mid": "1h", "low": "5m"},
@@ -36,6 +37,85 @@ def sanitize_symbol(symbol: str) -> str:
     if not cleaned or len(cleaned) > 15:
         raise ValueError(f"Símbolo inválido: {symbol}")
     return cleaned
+
+
+def sb_headers() -> dict:
+    return {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+        "Prefer": "return=representation",
+    }
+
+
+def sb_insert_signal(sig: dict) -> Optional[dict]:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return None
+    try:
+        payload = {
+            "symbol": sig["symbol"],
+            "strategy": sig["strategy"],
+            "direction": sig["direction"],
+            "fibo_pct": sig["fibo_pct"],
+            "entry": sig["entry"],
+            "stop_loss": sig["stop_loss"],
+            "take_profit": sig["take_profit"],
+            "sl_pct": sig["sl_pct"],
+            "capital_usd": sig["capital_usd"],
+            "rr": sig["rr"],
+            "status": "ABIERTA",
+        }
+        r = requests.post(f"{SUPABASE_URL}/rest/v1/senales_bot", headers=sb_headers(), json=payload, timeout=8)
+        r.raise_for_status()
+        data = r.json()
+        return data[0] if data else None
+    except Exception as exc:
+        logging.error("Error guardando señal en Supabase: %s", exc)
+        return None
+
+
+def sb_get_open_signals() -> List[dict]:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return []
+    try:
+        url = f"{SUPABASE_URL}/rest/v1/senales_bot?status=eq.ABIERTA&select=*"
+        r = requests.get(url, headers=sb_headers(), timeout=8)
+        r.raise_for_status()
+        return r.json()
+    except Exception as exc:
+        logging.error("Error leyendo señales abiertas: %s", exc)
+        return []
+
+
+def sb_close_signal(sig_id: str, status: str, resultado_r: float) -> None:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return
+    try:
+        url = f"{SUPABASE_URL}/rest/v1/senales_bot?id=eq.{sig_id}"
+        payload = {
+            "status": status,
+            "resultado_r": round(resultado_r, 2),
+            "closed_at": datetime.now(timezone.utc).isoformat(),
+        }
+        requests.patch(url, headers=sb_headers(), json=payload, timeout=8).raise_for_status()
+    except Exception as exc:
+        logging.error("Error cerrando señal %s: %s", sig_id, exc)
+
+
+def sb_get_win_rate_summary() -> Tuple[int, int, float]:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return 0, 0, 0.0
+    try:
+        url = f"{SUPABASE_URL}/rest/v1/senales_bot?status=in.(GANADA,PERDIDA)&select=status"
+        r = requests.get(url, headers=sb_headers(), timeout=8)
+        r.raise_for_status()
+        rows = r.json()
+        total = len(rows)
+        won = sum(1 for row in rows if row.get("status") == "GANADA")
+        rate = (won / total * 100) if total > 0 else 0.0
+        return won, total, round(rate, 1)
+    except Exception:
+        return 0, 0, 0.0
 
 
 def send_telegram_message(text: str) -> bool:
@@ -93,7 +173,6 @@ def calculate_ema(closes: List[float], period: int = 50) -> List[float]:
 
 
 def analyze_trend_direction(klines: List[dict]) -> str:
-    """Regla 1: Misma lógica exacta que la App Web (máximos/mínimos crecientes/decrecientes)."""
     recent = klines[-30:]
     half = len(recent) // 2
     first_half, second_half = recent[:half], recent[half:]
@@ -107,17 +186,14 @@ def analyze_trend_direction(klines: List[dict]) -> str:
     total_range_pct = ((max(high_1, high_2) - min(low_1, low_2)) / last_close) * 100
     if total_range_pct < 0.35:
         return "RANGO"
-
     if high_2 > high_1 and low_2 > low_1:
         return "ALCISTA"
     if high_2 < high_1 and low_2 < low_1:
         return "BAJISTA"
-
     return "RANGO"
 
 
 def analyze_fibonacci_pullback(klines: List[dict], direction: str) -> Tuple[bool, float, float, float]:
-    """Regla 2: Retroceso de Fibonacci entre 35% y 65% (zona 38.2% - 61.8%)."""
     window = klines[-40:]
     swing_high = max(c["high"] for c in window)
     swing_low = min(c["low"] for c in window)
@@ -127,19 +203,12 @@ def analyze_fibonacci_pullback(klines: List[dict], direction: str) -> Tuple[bool
     if impulse <= 0:
         return False, 0.0, swing_low, swing_high
 
-    if direction == "BAJISTA":
-        retracement = ((current_price - swing_low) / impulse) * 100
-    else:
-        retracement = ((swing_high - current_price) / impulse) * 100
-
-    is_valid = 35.0 <= retracement <= 65.0
-    return is_valid, round(retracement, 1), swing_low, swing_high
+    retracement = ((current_price - swing_low) / impulse) * 100 if direction == "BAJISTA" else ((swing_high - current_price) / impulse) * 100
+    return (35.0 <= retracement <= 65.0), round(retracement, 1), swing_low, swing_high
 
 
 def evaluate_strategy(symbol: str, strategy_name: str, timeframes: dict, data_cache: dict) -> Optional[dict]:
-    k_high = data_cache.get(timeframes["high"])
-    k_mid = data_cache.get(timeframes["mid"])
-    k_low = data_cache.get(timeframes["low"])
+    k_high, k_mid, k_low = data_cache.get(timeframes["high"]), data_cache.get(timeframes["mid"]), data_cache.get(timeframes["low"])
     if not k_high or not k_mid or not k_low:
         return None
 
@@ -156,13 +225,8 @@ def evaluate_strategy(symbol: str, strategy_name: str, timeframes: dict, data_ca
     if not ema_50_series:
         return None
 
-    last_close = low_closes[-1]
-    last_ema = ema_50_series[-1]
-
-    # Regla 4: Confirmación de EMA 50 alineada con la App Web
-    ema_confirmed = (direction == "ALCISTA" and last_close > last_ema) or (
-        direction == "BAJISTA" and last_close < last_ema
-    )
+    last_close, last_ema = low_closes[-1], ema_50_series[-1]
+    ema_confirmed = (direction == "ALCISTA" and last_close > last_ema) or (direction == "BAJISTA" and last_close < last_ema)
     if not ema_confirmed:
         return None
 
@@ -197,8 +261,51 @@ def evaluate_strategy(symbol: str, strategy_name: str, timeframes: dict, data_ca
     }
 
 
-def format_alert_message(sig: dict) -> str:
+def check_open_signals(market_candles_1m: Dict[str, List[dict]]) -> None:
+    """Evalúa si las señales abiertas en Supabase tocaron Take Profit o Stop Loss."""
+    open_signals = sb_get_open_signals()
+    for sig in open_signals:
+        sym = sig["symbol"]
+        candles = market_candles_1m.get(sym)
+        if not candles:
+            continue
+
+        recent_high = max(c["high"] for c in candles[-3:])
+        recent_low = min(c["low"] for c in candles[-3:])
+        tp = float(sig["take_profit"])
+        sl = float(sig["stop_loss"])
+        rr = float(sig.get("rr") or 1.0)
+        is_long = "COMPRA" in sig["direction"]
+
+        outcome = None
+        res_r = 0.0
+        if is_long:
+            if recent_low <= sl:
+                outcome, res_r = "PERDIDA", -1.0
+            elif recent_high >= tp:
+                outcome, res_r = "GANADA", rr
+        else:
+            if recent_high >= sl:
+                outcome, res_r = "PERDIDA", -1.0
+            elif recent_low <= tp:
+                outcome, res_r = "GANADA", rr
+
+        if outcome:
+            sb_close_signal(sig["id"], outcome, res_r)
+            won, total, win_rate = sb_get_win_rate_summary()
+            badge = "✅ GANADA" if outcome == "GANADA" else "❌ PERDIDA"
+            r_txt = f"+{res_r:.2f}R" if res_r > 0 else "-1.00R"
+            send_telegram_message(
+                f"🏁 <b>SEÑAL CERRADA: {sym}</b>\n"
+                f"• <b>Estrategia:</b> {sig['strategy']} ({sig['direction']})\n"
+                f"• <b>Resultado:</b> <b>{badge}</b> ({r_txt})\n"
+                f"• <b>Efectividad del Bot:</b> <b>{win_rate}%</b> ({won}/{total} ganadas)"
+            )
+
+
+def format_alert_message(sig: dict, win_rate: float, total_closed: int) -> str:
     emoji = "🟢" if "COMPRA" in sig["direction"] else "🔴"
+    eff_line = f"\n📈 <b>Efectividad Histórica del Bot:</b> <b>{win_rate}%</b> ({total_closed} cerradas)" if total_closed > 0 else ""
     return (
         f"{emoji} <b>SEÑAL EN VIVO: {sig['symbol']}</b>\n"
         f"📊 <b>Estilo:</b> {sig['strategy']} ({sig['timeframes']})\n"
@@ -212,17 +319,16 @@ def format_alert_message(sig: dict) -> str:
         f"• <b>Stop Loss:</b> <code>{sig['stop_loss']:.4f}</code> (-{sig['sl_pct']}%)\n"
         f"• <b>Take Profit:</b> <code>{sig['take_profit']:.4f}</code> (R:R 1:{sig['rr']})\n"
         f"• <b>Posición (Riesgo ${config.RIESGO_POR_TRADE_USD}):</b> <b>${sig['capital_usd']} USD</b>"
+        f"{eff_line}"
     )
 
 
 def scanner_worker():
-    """Hilo continuo en segundo plano que revisa el mercado cada 20 segundos."""
     logging.info("🚀 Hilo de escaneo continuo iniciado (cada %ds).", config.SCAN_INTERVAL_SECONDS)
     send_telegram_message(
-        f"⚡ <b>Escáner 24/7 en Tiempo Real Activo</b>\n"
+        f"⚡ <b>Escáner 24/7 + Auditoría Win Rate Activo</b>\n"
         f"• Frecuencia: cada <b>{config.SCAN_INTERVAL_SECONDS}s</b>\n"
-        f"• Estrategias: Scalping, Day Trading y Swing Trading\n"
-        f"• Pares: <code>{', '.join(config.SYMBOLS)}</code>"
+        f"• Registro automático en Bitácora: <b>Activado</b>"
     )
 
     all_intervals = {"1w", "1d", "1h", "5m", "1m"}
@@ -230,6 +336,8 @@ def scanner_worker():
     while True:
         try:
             now = datetime.now(timezone.utc)
+            candles_1m_map: Dict[str, List[dict]] = {}
+
             for raw_symbol in config.SYMBOLS:
                 symbol = sanitize_symbol(raw_symbol)
                 data_cache = {}
@@ -237,6 +345,9 @@ def scanner_worker():
                     klines = fetch_klines(symbol, tf, limit=100)
                     if klines:
                         data_cache[tf] = klines
+
+                if "1m" in data_cache:
+                    candles_1m_map[symbol] = data_cache["1m"]
 
                 for strat_name, tfs in STRATEGIES.items():
                     signal = evaluate_strategy(symbol, strat_name, tfs, data_cache)
@@ -247,11 +358,14 @@ def scanner_worker():
                     last_sent = sent_alerts_cache.get(cache_key)
 
                     if not last_sent or (now - last_sent) >= timedelta(minutes=config.COOLDOWN_MINUTES):
-                        if send_telegram_message(format_alert_message(signal)):
+                        sb_insert_signal(signal)
+                        _, total_c, win_r = sb_get_win_rate_summary()
+                        if send_telegram_message(format_alert_message(signal, win_r, total_c)):
                             sent_alerts_cache[cache_key] = now
                             stats["alerts_sent"] += 1
-                            logging.info("✅ Señal enviada: %s %s %s", symbol, strat_name, signal["direction"])
+                            logging.info("✅ Señal registrada y enviada: %s %s", symbol, strat_name)
 
+            check_open_signals(candles_1m_map)
             stats["cycles"] += 1
             stats["last_scan"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         except Exception as exc:
@@ -261,20 +375,15 @@ def scanner_worker():
 
 
 class HealthHandler(BaseHTTPRequestHandler):
-    """Servidor mínimo para mantener vivo el Web Service gratuito en Render."""
-
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-type", "text/plain; charset=utf-8")
         self.end_headers()
-        body = (
-            f"OK | Ciclos: {stats['cycles']} | Alertas: {stats['alerts_sent']} | "
-            f"Ultimo escaneo: {stats['last_scan']}"
-        )
+        body = f"OK | Ciclos: {stats['cycles']} | Alertas: {stats['alerts_sent']} | Ultimo escaneo: {stats['last_scan']}"
         self.wfile.write(body.encode("utf-8"))
 
     def log_message(self, format, *args):
-        return  # Silencia logs HTTP repetitivos de UptimeRobot
+        return
 
 
 if __name__ == "__main__":
