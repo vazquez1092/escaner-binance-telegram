@@ -1,6 +1,6 @@
 """
-Escáner Multitemporal 24/7 con Diagnóstico Técnico de Pérdidas,
-Configuración Dinámica en Supabase y Auto-Optimización Mensual con Gemini AI.
+Escáner Multitemporal 24/7 Calibrado (Scalping Alta Precisión: Estructura + Fibo + Rechazo EMA 50 + RSI 14)
+con Diagnóstico Técnico de Pérdidas y Auto-Optimización Mensual con Gemini AI.
 """
 import os
 import re
@@ -27,19 +27,18 @@ SUPABASE_KEY = os.getenv("SUPABASE_ANON_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 ARG_TZ = timezone(timedelta(hours=-3))
 
+# Solo Scalping activo tras auditoría de rendimiento (Day/Swing pausados por baja efectividad)
 STRATEGIES = {
     "SCALPING": {"high": "1h", "mid": "5m", "low": "1m"},
-    "DAY TRADING": {"high": "1d", "mid": "1h", "low": "5m"},
-    "SWING TRADING": {"high": "1w", "mid": "1d", "low": "1h"},
 }
 
 DEFAULT_BOT_CONFIG = {
-    "fibo_min": 35.0,
-    "fibo_max": 65.0,
-    "min_range_pct": 0.35,
-    "sl_buffer_pct": 0.10,
-    "min_rr": 1.0,
-    "cooldown_minutes": 25,
+    "fibo_min": 38.2,
+    "fibo_max": 58.0,
+    "min_range_pct": 0.55,
+    "sl_buffer_pct": 0.20,
+    "min_rr": 1.3,
+    "cooldown_minutes": 45,
     "last_monthly_report": "",
 }
 
@@ -63,7 +62,7 @@ def sb_headers() -> dict:
 
 
 def sb_get_bot_config() -> dict:
-    """Lee los parámetros auto-calibrados desde Supabase."""
+    """Lee los parámetros calibrados desde Supabase."""
     cfg = DEFAULT_BOT_CONFIG.copy()
     if not SUPABASE_URL or not SUPABASE_KEY:
         return cfg
@@ -75,7 +74,7 @@ def sb_get_bot_config() -> dict:
                 if row.get(k) is not None:
                     cfg[k] = float(row[k]) if isinstance(cfg[k], float) else (int(row[k]) if isinstance(cfg[k], int) else row[k])
     except Exception as exc:
-        logging.warning("Usando configuración por defecto (error leyendo bot_config): %s", exc)
+        logging.warning("Usando configuración calibrada por defecto: %s", exc)
     return cfg
 
 
@@ -213,6 +212,25 @@ def calculate_ema(closes: List[float], period: int = 50) -> List[float]:
     return ema_values
 
 
+def calculate_rsi(closes: List[float], period: int = 14) -> Optional[float]:
+    if len(closes) < period + 1:
+        return None
+    deltas = [closes[i] - closes[i - 1] for i in range(1, len(closes))]
+    gains = [max(d, 0.0) for d in deltas]
+    losses = [abs(min(d, 0.0)) for d in deltas]
+
+    avg_gain = sum(gains[:period]) / period
+    avg_loss = sum(losses[:period]) / period
+    for i in range(period, len(deltas)):
+        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
+        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+
+    if avg_loss == 0:
+        return 100.0
+    rs = avg_gain / avg_loss
+    return round(100.0 - (100.0 / (1.0 + rs)), 1)
+
+
 def analyze_trend_direction(klines: List[dict], min_range_pct: float) -> Tuple[str, float]:
     recent = klines[-30:]
     half = len(recent) // 2
@@ -224,12 +242,19 @@ def analyze_trend_direction(klines: List[dict], min_range_pct: float) -> Tuple[s
     low_2 = min(c["low"] for c in second_half)
     last_close = recent[-1]["close"]
 
+    # Confirmar también que la tendencia mayor tenga pendiente real (EMA 50 en 1H alineada)
+    closes_h = [c["close"] for c in klines]
+    ema_h = calculate_ema(closes_h, 50)
+    if not ema_h:
+        return "RANGO", 0.0
+
     total_range_pct = round(((max(high_1, high_2) - min(low_1, low_2)) / last_close) * 100, 3)
     if total_range_pct < min_range_pct:
         return "RANGO", total_range_pct
-    if high_2 > high_1 and low_2 > low_1:
+
+    if high_2 > high_1 and low_2 > low_1 and last_close > ema_h[-1]:
         return "ALCISTA", total_range_pct
-    if high_2 < high_1 and low_2 < low_1:
+    if high_2 < high_1 and low_2 < low_1 and last_close < ema_h[-1]:
         return "BAJISTA", total_range_pct
     return "RANGO", total_range_pct
 
@@ -249,44 +274,76 @@ def analyze_fibonacci_pullback(klines: List[dict], direction: str, fibo_min: flo
 
 
 def evaluate_strategy(symbol: str, strategy_name: str, timeframes: dict, data_cache: dict, bot_cfg: dict) -> Optional[dict]:
-    k_high, k_mid, k_low = data_cache.get(timeframes["high"]), data_cache.get(timeframes["mid"]), data_cache.get(timeframes["low"])
+    k_high = data_cache.get(timeframes["high"])
+    k_mid = data_cache.get(timeframes["mid"])
+    k_low = data_cache.get(timeframes["low"])
     if not k_high or not k_mid or not k_low:
         return None
 
+    # Paso 1: Tendencia mayor sólida y alineada con su EMA 50
     direction, range_pct = analyze_trend_direction(k_high, bot_cfg["min_range_pct"])
     if direction == "RANGO":
         return None
 
+    # Paso 2: Retroceso saludable de Fibonacci en marco medio (38.2% - 58.0%)
     fibo_valid, fibo_pct, swing_low, swing_high = analyze_fibonacci_pullback(
         k_mid, direction, bot_cfg["fibo_min"], bot_cfg["fibo_max"]
     )
     if not fibo_valid:
         return None
 
+    # Paso 3: Gatillo de rechazo en EMA 50 + Filtro RSI(14) en temporalidad de ejecución
     low_closes = [c["close"] for c in k_low]
     ema_50_series = calculate_ema(low_closes, 50)
-    if not ema_50_series:
+    rsi_14 = calculate_rsi(low_closes, 14)
+    if not ema_50_series or rsi_14 is None:
         return None
 
-    last_close, last_ema = low_closes[-1], ema_50_series[-1]
-    ema_confirmed = (direction == "ALCISTA" and last_close > last_ema) or (direction == "BAJISTA" and last_close < last_ema)
-    if not ema_confirmed:
+    last_candle = k_low[-1]
+    prev_candle = k_low[-2]
+    last_close = last_candle["close"]
+    last_ema = ema_50_series[-1]
+
+    # Verificar que hubo acercamiento real a la EMA 50 en las últimas 4 velas (pullback real, no precio disparado lejos)
+    recent_4 = k_low[-4:]
+    near_ema = any(abs(c["low"] - last_ema) / last_ema <= 0.0025 or abs(c["high"] - last_ema) / last_ema <= 0.0025 for c in recent_4)
+    if not near_ema:
         return None
 
+    if direction == "ALCISTA":
+        # Vela verde de rechazo sobre EMA 50, superando el cierre anterior y RSI sin sobrecompra (42 a 64)
+        candle_ok = last_close > last_ema and last_close > last_candle["open"] and last_close > prev_candle["close"]
+        rsi_ok = 42.0 <= rsi_14 <= 64.0
+    else:
+        # Vela roja de rechazo bajo EMA 50, perdiendo el cierre anterior y RSI sin sobreventa (36 a 58)
+        candle_ok = last_close < last_ema and last_close < last_candle["open"] and last_close < prev_candle["close"]
+        rsi_ok = 36.0 <= rsi_14 <= 58.0
+
+    if not (candle_ok and rsi_ok):
+        return None
+
+    # Paso 4: Cálculo de Stop Loss holgado y Take Profit realista (acotado entre min_rr y 3.5R)
     entry = last_close
     buffer_mult = bot_cfg["sl_buffer_pct"] / 100.0
     if direction == "ALCISTA":
-        stop_loss = min(c["low"] for c in k_low[-10:]) * (1.0 - buffer_mult)
-        take_profit = swing_high
+        stop_loss = min(c["low"] for c in k_low[-12:]) * (1.0 - buffer_mult)
+        risk_dist = abs(entry - stop_loss)
+        raw_tp = swing_high
+        max_tp = entry + (risk_dist * 3.5)
+        take_profit = min(raw_tp, max_tp)
     else:
-        stop_loss = max(c["high"] for c in k_low[-10:]) * (1.0 + buffer_mult)
-        take_profit = swing_low
+        stop_loss = max(c["high"] for c in k_low[-12:]) * (1.0 + buffer_mult)
+        risk_dist = abs(entry - stop_loss)
+        raw_tp = swing_low
+        min_tp = entry - (risk_dist * 3.5)
+        take_profit = max(raw_tp, min_tp)
 
-    sl_distance_pct = abs((entry - stop_loss) / entry) * 100
-    if sl_distance_pct <= 0:
+    sl_distance_pct = (risk_dist / entry) * 100
+    # Evitar stops microscópicos (< 0.25%) que son barridos por spread/mechas
+    if sl_distance_pct < 0.25:
         return None
 
-    rr_ratio = abs(take_profit - entry) / abs(entry - stop_loss)
+    rr_ratio = abs(take_profit - entry) / risk_dist
     if rr_ratio < bot_cfg["min_rr"]:
         return None
 
@@ -300,6 +357,7 @@ def evaluate_strategy(symbol: str, strategy_name: str, timeframes: dict, data_ca
         "probability": 100,
         "fibo_pct": fibo_pct,
         "range_pct": range_pct,
+        "rsi_14": rsi_14,
         "entry": entry,
         "stop_loss": stop_loss,
         "take_profit": take_profit,
@@ -318,24 +376,20 @@ def diagnose_loss_reason(sig: dict, candles: List[dict], duration_min: float) ->
     last_candle = candles[-1]
     is_long = "COMPRA" in sig["direction"]
 
-    # 1. Barrido de liquidez por mecha
     if is_long and last_candle["close"] > float(sig["stop_loss"]):
         reasons.append("Barrido de mecha (SL perforado intravela y cierre por encima)")
     elif not is_long and last_candle["close"] < float(sig["stop_loss"]):
         reasons.append("Barrido de mecha (SL perforado intravela y cierre por debajo)")
 
-    # 2. Stop Loss demasiado ajustado
-    if sl_pct < 0.25:
-        reasons.append(f"SL muy ajustado ({sl_pct}%) frente al ruido de mercado")
+    if sl_pct < 0.30:
+        reasons.append(f"SL ajustado ({sl_pct}%) frente a volatilidad")
 
-    # 3. Retroceso profundo o prematuro en Fibonacci
-    if fibo > 58.0:
+    if fibo > 56.0:
         reasons.append(f"Retroceso profundo ({fibo}%), impulso perdió fuerza")
     elif fibo < 39.0:
-        reasons.append(f"Entrada prematura en Fibo ({fibo}%) antes de completar corrección")
+        reasons.append(f"Entrada prematura en Fibo ({fibo}%)")
 
-    # 4. Tendencia mayor débil o caída abrupta
-    if rng and rng < 0.55:
+    if rng and rng < 0.60:
         reasons.append(f"Tendencia mayor con poca amplitud ({rng}%)")
     if duration_min <= 3.0:
         reasons.append(f"Reversión violenta en {duration_min:.1f} min")
@@ -343,8 +397,7 @@ def diagnose_loss_reason(sig: dict, candles: List[dict], duration_min: float) ->
     return " | ".join(reasons) if reasons else "Reversión estructural contra tendencia mayor"
 
 
-def check_open_signals(market_candles_1m: Dict[str, List[dict]]) -> None:
-    open_signals = sb_get_open_signals()
+def check_open_signals(market_candles_1m: Dict[str, List[dict]], open_signals: List[dict]) -> None:
     now_utc = datetime.now(timezone.utc)
 
     for sig in open_signals:
@@ -395,26 +448,26 @@ def check_open_signals(market_candles_1m: Dict[str, List[dict]]) -> None:
             )
 
 
-def run_monthly_ai_optimization(bot_cfg: dict) -> None:
-    """Se ejecuta el último día de cada mes a las 23:50 (ARG) para auditar y auto-calibrar el bot."""
+def run_monthly_ai_optimization(bot_cfg: dict, force_test: bool = False) -> Tuple[bool, str]:
+    """Ejecuta la auditoría mensual con Gemini AI."""
     now_arg = datetime.now(ARG_TZ)
     last_day = calendar.monthrange(now_arg.year, now_arg.month)[1]
     month_tag = now_arg.strftime("%Y-%m")
 
-    if now_arg.day != last_day or now_arg.hour != 23 or now_arg.minute < 50:
-        return
-    if bot_cfg.get("last_monthly_report") == month_tag:
-        return
+    if not force_test:
+        if now_arg.day != last_day or now_arg.hour != 23 or now_arg.minute < 50:
+            return False, "No es horario de cierre."
+        if bot_cfg.get("last_monthly_report") == month_tag:
+            return False, "Informe mensual ya enviado."
 
-    logging.info("📊 Iniciando cierre mensual y optimización con IA para %s...", month_tag)
+    logging.info("📊 Generando informe mensual con Gemini AI (test=%s)...", force_test)
     start_month_utc = datetime(now_arg.year, now_arg.month, 1, 0, 0, tzinfo=ARG_TZ).astimezone(timezone.utc).isoformat()
 
     try:
         url = f"{SUPABASE_URL}/rest/v1/senales_bot?created_at=gte.{start_month_utc}&status=in.(GANADA,PERDIDA)&select=*"
         rows = requests.get(url, headers=sb_headers(), timeout=10).json()
     except Exception as exc:
-        logging.error("Error leyendo operaciones del mes: %s", exc)
-        return
+        return False, f"Error leyendo Supabase: {exc}"
 
     total = len(rows)
     won = sum(1 for r in rows if r["status"] == "GANADA")
@@ -431,13 +484,13 @@ def run_monthly_ai_optimization(bot_cfg: dict) -> None:
             "sl_pct": r.get("sl_pct"),
             "rr": r.get("rr"),
             "duration_min": r.get("duration_min"),
-            "loss_reason": r.get("loss_reason"),
+            "loss_reason": r.get("loss_reason") or "Reversión contra tendencia",
         }
         for r in lost_rows[:30]
     ]
 
-    ai_analysis = "No se configuró GEMINI_API_KEY; se mantienen los parámetros actuales."
-    applied_changes_txt = "Sin cambios automáticos."
+    ai_analysis = "Sin datos suficientes aún."
+    applied_changes_txt = "Sin cambios aplicados."
 
     if GEMINI_API_KEY and total > 0:
         prompt = (
@@ -449,12 +502,12 @@ def run_monthly_ai_optimization(bot_cfg: dict) -> None:
             "{\n"
             '  "diagnostico_tecnico": "Explicación concisa en español (máx 4 líneas) de por qué se perdieron las operaciones.",\n'
             '  "nuevos_parametros": {\n'
-            '    "fibo_min": 38.0,\n'
-            '    "fibo_max": 61.8,\n'
-            '    "min_range_pct": 0.40,\n'
-            '    "sl_buffer_pct": 0.15,\n'
-            '    "min_rr": 1.2,\n'
-            '    "cooldown_minutes": 30\n'
+            '    "fibo_min": 38.2,\n'
+            '    "fibo_max": 58.0,\n'
+            '    "min_range_pct": 0.55,\n'
+            '    "sl_buffer_pct": 0.20,\n'
+            '    "min_rr": 1.3,\n'
+            '    "cooldown_minutes": 45\n'
             "  }\n"
             "}"
         )
@@ -471,18 +524,21 @@ def run_monthly_ai_optimization(bot_cfg: dict) -> None:
             ai_analysis = parsed.get("diagnostico_tecnico", ai_analysis)
             np = parsed.get("nuevos_parametros", {})
 
-            # Límites de seguridad estrictos para evitar calibraciones extremas
             safe_updates = {
                 "fibo_min": max(30.0, min(45.0, float(np.get("fibo_min", bot_cfg["fibo_min"])))),
-                "fibo_max": max(55.0, min(68.0, float(np.get("fibo_max", bot_cfg["fibo_max"])))),
-                "min_range_pct": max(0.25, min(0.80, float(np.get("min_range_pct", bot_cfg["min_range_pct"])))),
-                "sl_buffer_pct": max(0.05, min(0.35, float(np.get("sl_buffer_pct", bot_cfg["sl_buffer_pct"])))),
-                "min_rr": max(1.0, min(2.0, float(np.get("min_rr", bot_cfg["min_rr"])))),
-                "cooldown_minutes": int(max(15, min(60, int(np.get("cooldown_minutes", bot_cfg["cooldown_minutes"]))))),
-                "last_monthly_report": month_tag,
+                "fibo_max": max(52.0, min(65.0, float(np.get("fibo_max", bot_cfg["fibo_max"])))),
+                "min_range_pct": max(0.35, min(0.90, float(np.get("min_range_pct", bot_cfg["min_range_pct"])))),
+                "sl_buffer_pct": max(0.10, min(0.40, float(np.get("sl_buffer_pct", bot_cfg["sl_buffer_pct"])))),
+                "min_rr": max(1.1, min(2.5, float(np.get("min_rr", bot_cfg["min_rr"])))),
+                "cooldown_minutes": int(max(20, min(90, int(np.get("cooldown_minutes", bot_cfg["cooldown_minutes"]))))),
             }
-            sb_update_bot_config(safe_updates)
+            if not force_test:
+                safe_updates["last_monthly_report"] = month_tag
+                sb_update_bot_config(safe_updates)
+
+            modo_lbl = "(Vista previa sugerida por IA)" if force_test else "(Aplicados en Supabase)"
             applied_changes_txt = (
+                f"<i>{modo_lbl}</i>\n"
                 f"• Zona Fibo: <b>{safe_updates['fibo_min']}% - {safe_updates['fibo_max']}%</b>\n"
                 f"• Rango mínimo tendencia: <b>{safe_updates['min_range_pct']}%</b>\n"
                 f"• Buffer Stop Loss: <b>{safe_updates['sl_buffer_pct']}%</b>\n"
@@ -490,34 +546,35 @@ def run_monthly_ai_optimization(bot_cfg: dict) -> None:
                 f"• Cooldown: <b>{safe_updates['cooldown_minutes']} min</b>"
             )
         except Exception as exc:
-            logging.error("Error en optimización mensual Gemini: %s", exc)
-            sb_update_bot_config({"last_monthly_report": month_tag})
-    else:
+            return False, f"Error llamando a Gemini API: {exc}"
+    elif not force_test:
         sb_update_bot_config({"last_monthly_report": month_tag})
 
+    header_title = "🧪 <b>PRUEBA INFORME MENSUAL IA" if force_test else "📅 <b>INFORME MENSUAL DEL BOT"
     report_msg = (
-        f"📅 <b>INFORME MENSUAL DEL BOT ({month_tag})</b>\n\n"
+        f"{header_title} ({month_tag})</b>\n\n"
         f"📊 <b>Rendimiento del Mes:</b>\n"
         f"• Entradas cerradas: <b>{total}</b>\n"
         f"• Ganadas: <b>{won} ✅</b> | Perdidas: <b>{lost} ❌</b>\n"
         f"• Efectividad: <b>{win_rate}%</b> | Balance: <b>{net_r:+.2f}R</b>\n\n"
-        f"🧠 <b>Diagnóstico Técnico (IA):</b>\n{ai_analysis}\n\n"
-        f"⚙️ <b>Ajustes Aplicados para el Próximo Mes:</b>\n{applied_changes_txt}"
+        f"🧠 <b>Diagnóstico Técnico (Gemini AI):</b>\n{ai_analysis}\n\n"
+        f"⚙️ <b>Ajustes para el Próximo Mes:</b>\n{applied_changes_txt}"
     )
-    send_telegram_message(report_msg)
+    ok = send_telegram_message(report_msg)
+    return ok, "Informe enviado a Telegram correctamente." if ok else "Falló el envío a Telegram."
 
 
 def format_alert_message(sig: dict, win_rate: float, total_closed: int) -> str:
     emoji = "🟢" if "COMPRA" in sig["direction"] else "🔴"
     eff_line = f"\n📈 <b>Efectividad Histórica del Bot:</b> <b>{win_rate}%</b> ({total_closed} cerradas)" if total_closed > 0 else ""
     return (
-        f"{emoji} <b>SEÑAL EN VIVO: {sig['symbol']}</b>\n"
+        f"{emoji} <b>SEÑAL CALIBRADA: {sig['symbol']}</b>\n"
         f"📊 <b>Estilo:</b> {sig['strategy']} ({sig['timeframes']})\n"
-        f"🎯 <b>Acción:</b> {sig['direction']} | <b>Confluencia:</b> {sig['probability']}%\n\n"
+        f"🎯 <b>Acción:</b> {sig['direction']} | <b>Filtro:</b> Rechazo EMA50 + RSI {sig['rsi_14']}\n\n"
         f"📐 <b>Confirmaciones:</b>\n"
-        f"• Tendencia Mayor: Alineada ({sig['range_pct']}%)\n"
-        f"• Retroceso Fibo ({sig['timeframes'].split(' → ')[1]}): <b>{sig['fibo_pct']}%</b>\n"
-        f"• Gatillo EMA 50 ({sig['timeframes'].split(' → ')[2]}): Confirmado\n\n"
+        f"• Tendencia 1H + EMA50: Alineada ({sig['range_pct']}%)\n"
+        f"• Retroceso Fibo (5M): <b>{sig['fibo_pct']}%</b>\n"
+        f"• Gatillo 1M: Rechazo EMA 50 + RSI <b>{sig['rsi_14']}</b>\n\n"
         f"💰 <b>Plan de Ejecución:</b>\n"
         f"• <b>Entrada:</b> <code>{sig['entry']:.4f}</code>\n"
         f"• <b>Stop Loss:</b> <code>{sig['stop_loss']:.4f}</code> (-{sig['sl_pct']}%)\n"
@@ -528,19 +585,22 @@ def format_alert_message(sig: dict, win_rate: float, total_closed: int) -> str:
 
 
 def scanner_worker():
-    logging.info("🚀 Hilo continuo iniciado con auto-optimización mensual IA.")
+    logging.info("🚀 Hilo continuo calibrado iniciado (Scalping + RSI + Rechazo EMA50).")
     send_telegram_message(
-        f"⚡ <b>Escáner 24/7 + Auto-Optimización IA Activo</b>\n"
-        f"• Diagnóstico técnico por pérdida: <b>Activado</b>\n"
-        f"• Cierre e informe mensual automático: <b>Último día del mes 23:50h</b>"
+        f"🎯 <b>Motor Calibrado Activo (Filtro Alta Precisión)</b>\n"
+        f"• Estrategia activa: <b>Scalping (1H → 5M → 1M)</b>\n"
+        f"• Filtros: <b>Fibo 38.2–58% + Rechazo EMA 50 + RSI(14)</b>\n"
+        f"• Límite: <b>Máx. 1 operación abierta por par</b>"
     )
 
-    all_intervals = {"1w", "1d", "1h", "5m", "1m"}
+    all_intervals = {"1h", "5m", "1m"}
 
     while True:
         try:
             now = datetime.now(timezone.utc)
             bot_cfg = sb_get_bot_config()
+            open_signals = sb_get_open_signals()
+            open_symbols = {s["symbol"] for s in open_signals}
             candles_1m_map: Dict[str, List[dict]] = {}
 
             for raw_symbol in config.SYMBOLS:
@@ -554,6 +614,10 @@ def scanner_worker():
                 if "1m" in data_cache:
                     candles_1m_map[symbol] = data_cache["1m"]
 
+                # No abrir otra operación en el mismo par mientras ya haya una abierta
+                if symbol in open_symbols:
+                    continue
+
                 for strat_name, tfs in STRATEGIES.items():
                     signal = evaluate_strategy(symbol, strat_name, tfs, data_cache, bot_cfg)
                     if not signal:
@@ -564,13 +628,14 @@ def scanner_worker():
 
                     if not last_sent or (now - last_sent) >= timedelta(minutes=bot_cfg["cooldown_minutes"]):
                         sb_insert_signal(signal)
+                        open_symbols.add(symbol)
                         _, total_c, win_r = sb_get_win_rate_summary()
                         if send_telegram_message(format_alert_message(signal, win_r, total_c)):
                             sent_alerts_cache[cache_key] = now
                             stats["alerts_sent"] += 1
 
-            check_open_signals(candles_1m_map)
-            run_monthly_ai_optimization(bot_cfg)
+            check_open_signals(candles_1m_map, open_signals)
+            run_monthly_ai_optimization(bot_cfg, force_test=False)
 
             stats["cycles"] += 1
             stats["last_scan"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -584,7 +649,15 @@ class HealthHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
         self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
+
+        if self.path.startswith("/test-informe"):
+            cfg = sb_get_bot_config()
+            ok, msg = run_monthly_ai_optimization(cfg, force_test=True)
+            self.wfile.write(f"{'OK' if ok else 'ERROR'}: {msg}".encode("utf-8"))
+            return
+
         body = f"OK | Ciclos: {stats['cycles']} | Alertas: {stats['alerts_sent']} | Ultimo escaneo: {stats['last_scan']}"
         self.wfile.write(body.encode("utf-8"))
 
