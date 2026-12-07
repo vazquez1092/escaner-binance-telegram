@@ -474,7 +474,7 @@ def check_open_signals(market_candles_1m: Dict[str, List[dict]], open_signals: L
 
 
 def run_monthly_ai_optimization(bot_cfg: dict, force_test: bool = False) -> Tuple[bool, str]:
-    """Ejecuta la auditoría mensual con Gemini AI (compatible con claves AQ. y AIza.)."""
+    """Ejecuta la auditoría mensual con Gemini AI autodetectando los modelos activos en la cuenta."""
     now_arg = datetime.now(ARG_TZ)
     last_day = calendar.monthrange(now_arg.year, now_arg.month)[1]
     month_tag = now_arg.strftime("%Y-%m")
@@ -552,23 +552,46 @@ def run_monthly_ai_optimization(bot_cfg: dict, force_test: bool = False) -> Tupl
         try:
             parsed = None
             last_err = None
-            endpoints_to_try = [
-                "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.5-flash:generateContent",
-                "https://aiplatform.googleapis.com/v1/publishers/google/models/gemini-2.0-flash:generateContent",
-                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
-            ]
-            for g_url in endpoints_to_try:
+
+            # 1. Consultar dinámicamente los modelos activos habilitados en la clave
+            candidate_models = ["gemini-3-flash-preview", "gemini-2.5-flash-lite", "gemini-flash-latest"]
+            try:
+                m_resp = requests.get(
+                    "https://generativelanguage.googleapis.com/v1beta/models",
+                    params={"key": GEMINI_API_KEY},
+                    timeout=10,
+                )
+                if m_resp.status_code == 200:
+                    active_flash = [
+                        m["name"].replace("models/", "")
+                        for m in m_resp.json().get("models", [])
+                        if "generateContent" in m.get("supportedGenerationMethods", [])
+                        and ("flash" in m["name"].lower() or "gemini-3" in m["name"].lower())
+                        and not m["name"].lower().endswith("models/gemini-2.5-flash")
+                    ]
+                    if active_flash:
+                        candidate_models = active_flash + candidate_models
+            except Exception:
+                pass
+
+            # 2. Probar con el primer modelo disponible que responda 200 OK
+            for model_name in dict.fromkeys(candidate_models):
+                g_url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
                 g_resp = requests.post(
                     g_url,
                     params={"key": GEMINI_API_KEY},
-                    json={"contents": [{"role": "user", "parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json"}},
+                    json={
+                        "contents": [{"parts": [{"text": prompt}]}],
+                        "generationConfig": {"responseMimeType": "application/json"},
+                    },
                     timeout=25,
                 )
                 if g_resp.status_code == 200:
                     raw_text = g_resp.json()["candidates"][0]["content"]["parts"][0]["text"]
                     parsed = json.loads(raw_text)
+                    logging.info("✅ Informe generado con modelo: %s", model_name)
                     break
-                last_err = f"{g_url.split('/models/')[1]} -> HTTP {g_resp.status_code}: {g_resp.text[:160]}"
+                last_err = f"{model_name} -> HTTP {g_resp.status_code}: {g_resp.text[:160]}"
 
             if not parsed:
                 return False, f"Error llamando a Gemini API: {last_err}"
