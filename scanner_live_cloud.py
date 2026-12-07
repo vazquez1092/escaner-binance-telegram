@@ -4,6 +4,7 @@ con Diagnóstico Técnico de Pérdidas y Auto-Optimización Mensual con Gemini A
 """
 import os
 import re
+import html
 import json
 import time
 import calendar
@@ -67,8 +68,13 @@ def sb_get_bot_config() -> dict:
     if not SUPABASE_URL or not SUPABASE_KEY:
         return cfg
     try:
-        r = requests.get(f"{SUPABASE_URL}/rest/v1/bot_config?id=eq.1&select=*", headers=sb_headers(), timeout=6)
-        if r.status_code == 200 and r.json():
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/bot_config",
+            headers=sb_headers(),
+            params={"id": "eq.1", "select": "*"},
+            timeout=6,
+        )
+        if r.status_code == 200 and isinstance(r.json(), list) and r.json():
             row = r.json()[0]
             for k in cfg:
                 if row.get(k) is not None:
@@ -83,7 +89,13 @@ def sb_update_bot_config(updates: dict) -> None:
         return
     try:
         updates["updated_at"] = datetime.now(timezone.utc).isoformat()
-        requests.patch(f"{SUPABASE_URL}/rest/v1/bot_config?id=eq.1", headers=sb_headers(), json=updates, timeout=8).raise_for_status()
+        requests.patch(
+            f"{SUPABASE_URL}/rest/v1/bot_config",
+            headers=sb_headers(),
+            params={"id": "eq.1"},
+            json=updates,
+            timeout=8,
+        ).raise_for_status()
     except Exception as exc:
         logging.error("Error actualizando bot_config: %s", exc)
 
@@ -109,7 +121,7 @@ def sb_insert_signal(sig: dict) -> Optional[dict]:
         r = requests.post(f"{SUPABASE_URL}/rest/v1/senales_bot", headers=sb_headers(), json=payload, timeout=8)
         r.raise_for_status()
         data = r.json()
-        return data[0] if data else None
+        return data[0] if isinstance(data, list) and data else None
     except Exception as exc:
         logging.error("Error guardando señal en Supabase: %s", exc)
         return None
@@ -119,10 +131,15 @@ def sb_get_open_signals() -> List[dict]:
     if not SUPABASE_URL or not SUPABASE_KEY:
         return []
     try:
-        url = f"{SUPABASE_URL}/rest/v1/senales_bot?status=eq.ABIERTA&select=*"
-        r = requests.get(url, headers=sb_headers(), timeout=8)
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/senales_bot",
+            headers=sb_headers(),
+            params={"status": "eq.ABIERTA", "select": "*"},
+            timeout=8,
+        )
         r.raise_for_status()
-        return r.json()
+        data = r.json()
+        return data if isinstance(data, list) else []
     except Exception as exc:
         logging.error("Error leyendo señales abiertas: %s", exc)
         return []
@@ -132,7 +149,6 @@ def sb_close_signal(sig_id: str, status: str, resultado_r: float, duration_min: 
     if not SUPABASE_URL or not SUPABASE_KEY:
         return
     try:
-        url = f"{SUPABASE_URL}/rest/v1/senales_bot?id=eq.{sig_id}"
         payload = {
             "status": status,
             "resultado_r": round(resultado_r, 2),
@@ -140,7 +156,13 @@ def sb_close_signal(sig_id: str, status: str, resultado_r: float, duration_min: 
             "loss_reason": loss_reason,
             "closed_at": datetime.now(timezone.utc).isoformat(),
         }
-        requests.patch(url, headers=sb_headers(), json=payload, timeout=8).raise_for_status()
+        requests.patch(
+            f"{SUPABASE_URL}/rest/v1/senales_bot",
+            headers=sb_headers(),
+            params={"id": f"eq.{sig_id}"},
+            json=payload,
+            timeout=8,
+        ).raise_for_status()
     except Exception as exc:
         logging.error("Error cerrando señal %s: %s", sig_id, exc)
 
@@ -149,10 +171,16 @@ def sb_get_win_rate_summary() -> Tuple[int, int, float]:
     if not SUPABASE_URL or not SUPABASE_KEY:
         return 0, 0, 0.0
     try:
-        url = f"{SUPABASE_URL}/rest/v1/senales_bot?status=in.(GANADA,PERDIDA)&select=status"
-        r = requests.get(url, headers=sb_headers(), timeout=8)
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/senales_bot",
+            headers=sb_headers(),
+            params={"status": "in.(GANADA,PERDIDA)", "select": "status"},
+            timeout=8,
+        )
         r.raise_for_status()
         rows = r.json()
+        if not isinstance(rows, list):
+            return 0, 0, 0.0
         total = len(rows)
         won = sum(1 for row in rows if row.get("status") == "GANADA")
         rate = (won / total * 100) if total > 0 else 0.0
@@ -304,18 +332,16 @@ def evaluate_strategy(symbol: str, strategy_name: str, timeframes: dict, data_ca
     last_close = last_candle["close"]
     last_ema = ema_50_series[-1]
 
-    # Verificar que hubo acercamiento real a la EMA 50 en las últimas 4 velas (pullback real, no precio disparado lejos)
+    # Verificar acercamiento real a la EMA 50 en las últimas 4 velas (pullback real)
     recent_4 = k_low[-4:]
     near_ema = any(abs(c["low"] - last_ema) / last_ema <= 0.0025 or abs(c["high"] - last_ema) / last_ema <= 0.0025 for c in recent_4)
     if not near_ema:
         return None
 
     if direction == "ALCISTA":
-        # Vela verde de rechazo sobre EMA 50, superando el cierre anterior y RSI sin sobrecompra (42 a 64)
         candle_ok = last_close > last_ema and last_close > last_candle["open"] and last_close > prev_candle["close"]
         rsi_ok = 42.0 <= rsi_14 <= 64.0
     else:
-        # Vela roja de rechazo bajo EMA 50, perdiendo el cierre anterior y RSI sin sobreventa (36 a 58)
         candle_ok = last_close < last_ema and last_close < last_candle["open"] and last_close < prev_candle["close"]
         rsi_ok = 36.0 <= rsi_14 <= 58.0
 
@@ -339,7 +365,6 @@ def evaluate_strategy(symbol: str, strategy_name: str, timeframes: dict, data_ca
         take_profit = max(raw_tp, min_tp)
 
     sl_distance_pct = (risk_dist / entry) * 100
-    # Evitar stops microscópicos (< 0.25%) que son barridos por spread/mechas
     if sl_distance_pct < 0.25:
         return None
 
@@ -438,7 +463,7 @@ def check_open_signals(market_candles_1m: Dict[str, List[dict]], open_signals: L
             won, total, win_rate = sb_get_win_rate_summary()
             badge = "✅ GANADA" if outcome == "GANADA" else "❌ PERDIDA"
             r_txt = f"+{res_r:.2f}R" if res_r > 0 else "-1.00R"
-            reason_line = f"\n🔍 <b>Motivo técnico:</b> {loss_reason}" if loss_reason else ""
+            reason_line = f"\n🔍 <b>Motivo técnico:</b> {html.escape(loss_reason)}" if loss_reason else ""
             send_telegram_message(
                 f"🏁 <b>SEÑAL CERRADA: {sym}</b>\n"
                 f"• <b>Estrategia:</b> {sig['strategy']} ({sig['direction']})\n"
@@ -464,22 +489,35 @@ def run_monthly_ai_optimization(bot_cfg: dict, force_test: bool = False) -> Tupl
     start_month_utc = datetime(now_arg.year, now_arg.month, 1, 0, 0, tzinfo=ARG_TZ).astimezone(timezone.utc).isoformat()
 
     try:
-        url = f"{SUPABASE_URL}/rest/v1/senales_bot?created_at=gte.{start_month_utc}&status=in.(GANADA,PERDIDA)&select=*"
-        rows = requests.get(url, headers=sb_headers(), timeout=10).json()
+        resp = requests.get(
+            f"{SUPABASE_URL}/rest/v1/senales_bot",
+            headers=sb_headers(),
+            params={
+                "created_at": f"gte.{start_month_utc}",
+                "status": "in.(GANADA,PERDIDA)",
+                "select": "*",
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+        rows = resp.json()
+        if not isinstance(rows, list):
+            return False, f"Respuesta inesperada de Supabase: {rows}"
     except Exception as exc:
+        logging.error("Error leyendo Supabase: %s", exc)
         return False, f"Error leyendo Supabase: {exc}"
 
     total = len(rows)
-    won = sum(1 for r in rows if r["status"] == "GANADA")
-    lost_rows = [r for r in rows if r["status"] == "PERDIDA"]
+    won = sum(1 for r in rows if r.get("status") == "GANADA")
+    lost_rows = [r for r in rows if r.get("status") == "PERDIDA"]
     lost = len(lost_rows)
     win_rate = round((won / total * 100), 1) if total > 0 else 0.0
     net_r = round(sum(float(r.get("resultado_r") or 0) for r in rows), 2)
 
     loss_details = [
         {
-            "symbol": r["symbol"],
-            "strategy": r["strategy"],
+            "symbol": r.get("symbol"),
+            "strategy": r.get("strategy"),
             "fibo_pct": r.get("fibo_pct"),
             "sl_pct": r.get("sl_pct"),
             "rr": r.get("rr"),
@@ -516,12 +554,12 @@ def run_monthly_ai_optimization(bot_cfg: dict, force_test: bool = False) -> Tupl
             g_resp = requests.post(
                 g_url,
                 json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json"}},
-                timeout=20,
+                timeout=25,
             )
             g_resp.raise_for_status()
             raw_text = g_resp.json()["candidates"][0]["content"]["parts"][0]["text"]
             parsed = json.loads(raw_text)
-            ai_analysis = parsed.get("diagnostico_tecnico", ai_analysis)
+            ai_analysis = html.escape(str(parsed.get("diagnostico_tecnico", ai_analysis)))
             np = parsed.get("nuevos_parametros", {})
 
             safe_updates = {
@@ -546,6 +584,7 @@ def run_monthly_ai_optimization(bot_cfg: dict, force_test: bool = False) -> Tupl
                 f"• Cooldown: <b>{safe_updates['cooldown_minutes']} min</b>"
             )
         except Exception as exc:
+            logging.error("Error llamando a Gemini API: %s", exc)
             return False, f"Error llamando a Gemini API: {exc}"
     elif not force_test:
         sb_update_bot_config({"last_monthly_report": month_tag})
