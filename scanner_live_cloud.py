@@ -646,20 +646,28 @@ def scanner_worker():
 
 
 class HealthHandler(BaseHTTPRequestHandler):
-    def do_GET(self):
-        self.send_response(200)
-        self.send_header("Content-type", "text/plain; charset=utf-8")
+    def _send_text(self, text: str, status: int = 200):
+        data = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
+        self.wfile.write(data)
 
+    def do_GET(self):
         if self.path.startswith("/test-informe"):
-            cfg = sb_get_bot_config()
-            ok, msg = run_monthly_ai_optimization(cfg, force_test=True)
-            self.wfile.write(f"{'OK' if ok else 'ERROR'}: {msg}".encode("utf-8"))
+            def _bg_test():
+                cfg = sb_get_bot_config()
+                ok, msg = run_monthly_ai_optimization(cfg, force_test=True)
+                logging.info("Resultado prueba informe IA: %s - %s", ok, msg)
+
+            threading.Thread(target=_bg_test, daemon=True).start()
+            self._send_text("OK: Procesando informe con Gemini AI. Revisá tu Telegram en 5 segundos.")
             return
 
         body = f"OK | Ciclos: {stats['cycles']} | Alertas: {stats['alerts_sent']} | Ultimo escaneo: {stats['last_scan']}"
-        self.wfile.write(body.encode("utf-8"))
+        self._send_text(body)
 
     def log_message(self, format, *args):
         return
