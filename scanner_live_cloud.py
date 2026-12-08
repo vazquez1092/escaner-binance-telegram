@@ -1,5 +1,5 @@
 """
-Escáner Multitemporal 24/7 Calibrado (Scalping Alta Precisión: Estructura + Fibo + Rechazo EMA 50 + RSI 14)
+Escáner Multitemporal 24/7 Calibrado (Scalping + Day Trading: Estructura + Fibo + Rechazo EMA 50 + RSI 14)
 con Diagnóstico Técnico de Pérdidas y Auto-Optimización Mensual con Gemini AI.
 """
 import os
@@ -28,17 +28,18 @@ SUPABASE_KEY = os.getenv("SUPABASE_ANON_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 ARG_TZ = timezone(timedelta(hours=-3))
 
-# Solo Scalping activo tras auditoría de rendimiento (Day/Swing pausados por baja efectividad)
+# Scalping y Day Trading activos con filtro de Rechazo EMA 50 + RSI(14) + Tope 3.5R
 STRATEGIES = {
     "SCALPING": {"high": "1h", "mid": "5m", "low": "1m"},
+    "DAY TRADING": {"high": "1d", "mid": "1h", "low": "5m"},
 }
 
 DEFAULT_BOT_CONFIG = {
-    "fibo_min": 38.2,
-    "fibo_max": 58.0,
-    "min_range_pct": 0.55,
+    "fibo_min": 32.0,
+    "fibo_max": 61.8,
+    "min_range_pct": 0.35,
     "sl_buffer_pct": 0.20,
-    "min_rr": 1.3,
+    "min_rr": 1.15,
     "cooldown_minutes": 45,
     "last_monthly_report": "",
 }
@@ -270,7 +271,7 @@ def analyze_trend_direction(klines: List[dict], min_range_pct: float) -> Tuple[s
     low_2 = min(c["low"] for c in second_half)
     last_close = recent[-1]["close"]
 
-    # Confirmar también que la tendencia mayor tenga pendiente real (EMA 50 en 1H alineada)
+    # Confirmar que la tendencia mayor tenga pendiente real (EMA 50 alineada)
     closes_h = [c["close"] for c in klines]
     ema_h = calculate_ema(closes_h, 50)
     if not ema_h:
@@ -313,7 +314,7 @@ def evaluate_strategy(symbol: str, strategy_name: str, timeframes: dict, data_ca
     if direction == "RANGO":
         return None
 
-    # Paso 2: Retroceso saludable de Fibonacci en marco medio (38.2% - 58.0%)
+    # Paso 2: Retroceso saludable de Fibonacci en marco medio (32.0% - 61.8%)
     fibo_valid, fibo_pct, swing_low, swing_high = analyze_fibonacci_pullback(
         k_mid, direction, bot_cfg["fibo_min"], bot_cfg["fibo_max"]
     )
@@ -365,7 +366,7 @@ def evaluate_strategy(symbol: str, strategy_name: str, timeframes: dict, data_ca
         take_profit = max(raw_tp, min_tp)
 
     sl_distance_pct = (risk_dist / entry) * 100
-    if sl_distance_pct < 0.25:
+    if sl_distance_pct < 0.14:
         return None
 
     rr_ratio = abs(take_profit - entry) / risk_dist
@@ -406,15 +407,15 @@ def diagnose_loss_reason(sig: dict, candles: List[dict], duration_min: float) ->
     elif not is_long and last_candle["close"] < float(sig["stop_loss"]):
         reasons.append("Barrido de mecha (SL perforado intravela y cierre por debajo)")
 
-    if sl_pct < 0.30:
+    if sl_pct < 0.25:
         reasons.append(f"SL ajustado ({sl_pct}%) frente a volatilidad")
 
-    if fibo > 56.0:
+    if fibo > 58.0:
         reasons.append(f"Retroceso profundo ({fibo}%), impulso perdió fuerza")
-    elif fibo < 39.0:
+    elif fibo < 35.0:
         reasons.append(f"Entrada prematura en Fibo ({fibo}%)")
 
-    if rng and rng < 0.60:
+    if rng and rng < 0.45:
         reasons.append(f"Tendencia mayor con poca amplitud ({rng}%)")
     if duration_min <= 3.0:
         reasons.append(f"Reversión violenta en {duration_min:.1f} min")
@@ -540,11 +541,11 @@ def run_monthly_ai_optimization(bot_cfg: dict, force_test: bool = False) -> Tupl
             "{\n"
             '  "diagnostico_tecnico": "Explicación concisa en español (máx 4 líneas) de por qué se perdieron las operaciones.",\n'
             '  "nuevos_parametros": {\n'
-            '    "fibo_min": 38.2,\n'
-            '    "fibo_max": 58.0,\n'
-            '    "min_range_pct": 0.55,\n'
+            '    "fibo_min": 32.0,\n'
+            '    "fibo_max": 61.8,\n'
+            '    "min_range_pct": 0.35,\n'
             '    "sl_buffer_pct": 0.20,\n'
-            '    "min_rr": 1.3,\n'
+            '    "min_rr": 1.15,\n'
             '    "cooldown_minutes": 45\n'
             "  }\n"
             "}"
@@ -600,9 +601,9 @@ def run_monthly_ai_optimization(bot_cfg: dict, force_test: bool = False) -> Tupl
             np = parsed.get("nuevos_parametros", {})
 
             safe_updates = {
-                "fibo_min": max(30.0, min(45.0, float(np.get("fibo_min", bot_cfg["fibo_min"])))),
+                "fibo_min": max(28.0, min(45.0, float(np.get("fibo_min", bot_cfg["fibo_min"])))),
                 "fibo_max": max(52.0, min(65.0, float(np.get("fibo_max", bot_cfg["fibo_max"])))),
-                "min_range_pct": max(0.35, min(0.90, float(np.get("min_range_pct", bot_cfg["min_range_pct"])))),
+                "min_range_pct": max(0.30, min(0.90, float(np.get("min_range_pct", bot_cfg["min_range_pct"])))),
                 "sl_buffer_pct": max(0.10, min(0.40, float(np.get("sl_buffer_pct", bot_cfg["sl_buffer_pct"])))),
                 "min_rr": max(1.1, min(2.5, float(np.get("min_rr", bot_cfg["min_rr"])))),
                 "cooldown_minutes": int(max(20, min(90, int(np.get("cooldown_minutes", bot_cfg["cooldown_minutes"]))))),
@@ -648,9 +649,9 @@ def format_alert_message(sig: dict, win_rate: float, total_closed: int) -> str:
         f"📊 <b>Estilo:</b> {sig['strategy']} ({sig['timeframes']})\n"
         f"🎯 <b>Acción:</b> {sig['direction']} | <b>Filtro:</b> Rechazo EMA50 + RSI {sig['rsi_14']}\n\n"
         f"📐 <b>Confirmaciones:</b>\n"
-        f"• Tendencia 1H + EMA50: Alineada ({sig['range_pct']}%)\n"
-        f"• Retroceso Fibo (5M): <b>{sig['fibo_pct']}%</b>\n"
-        f"• Gatillo 1M: Rechazo EMA 50 + RSI <b>{sig['rsi_14']}</b>\n\n"
+        f"• Tendencia Mayor + EMA50: Alineada ({sig['range_pct']}%)\n"
+        f"• Retroceso Fibo: <b>{sig['fibo_pct']}%</b>\n"
+        f"• Gatillo: Rechazo EMA 50 + RSI <b>{sig['rsi_14']}</b>\n\n"
         f"💰 <b>Plan de Ejecución:</b>\n"
         f"• <b>Entrada:</b> <code>{sig['entry']:.4f}</code>\n"
         f"• <b>Stop Loss:</b> <code>{sig['stop_loss']:.4f}</code> (-{sig['sl_pct']}%)\n"
@@ -661,15 +662,15 @@ def format_alert_message(sig: dict, win_rate: float, total_closed: int) -> str:
 
 
 def scanner_worker():
-    logging.info("🚀 Hilo continuo calibrado iniciado (Scalping + RSI + Rechazo EMA50).")
+    logging.info("🚀 Hilo continuo calibrado iniciado (Scalping + Day Trading + RSI + Rechazo EMA50).")
     send_telegram_message(
-        f"🎯 <b>Motor Calibrado Activo (Filtro Alta Precisión)</b>\n"
-        f"• Estrategia activa: <b>Scalping (1H → 5M → 1M)</b>\n"
-        f"• Filtros: <b>Fibo 38.2–58% + Rechazo EMA 50 + RSI(14)</b>\n"
+        f"🎯 <b>Motor Calibrado Activo (Equilibrado)</b>\n"
+        f"• Estrategias: <b>Scalping (1H→5M→1M) + Day (1D→1H→5M)</b>\n"
+        f"• Filtros: <b>Fibo 32–61.8% + Rechazo EMA 50 + RSI(14)</b>\n"
         f"• Límite: <b>Máx. 1 operación abierta por par</b>"
     )
 
-    all_intervals = {"1h", "5m", "1m"}
+    all_intervals = {"1d", "1h", "5m", "1m"}
 
     while True:
         try:
